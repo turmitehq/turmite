@@ -224,6 +224,16 @@ printf '%s' "$encrypted" | base64 -d | age -d -i identity.txt | vault kv put sec
 
 Turmite never saves the encrypted key. A retry returns the IDs only. If you lose the first response, revoke that key before you request another one.
 
+### Read the IPN secret
+
+To check webhook signatures, get the IPN secret of the same project. Use a new request ID and the full public key of the recipient.
+
+```json
+{"op":"project.ipn_secret","request_id":"6fb716ab-d99f-43e6-8f10-b65cd0a06314","project_id":2,"recipient":"age1..."}
+```
+
+Use `ipn_secret_age_base64` in the same pipe. Turmite records the read in the audit log. A retry returns only `project_id` and `replayed: true`. To read the secret again, use a new request ID. This operation does not change the secret.
+
 ## turmite project
 
 Sets up shops without the dashboard. Each command needs `TURMITE_DATABASE_URL` and `TURMITE_SECRET`, asks for no two-factor code and writes to the audit log. Anyone who can run it has shell access to the server.

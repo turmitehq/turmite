@@ -96,6 +96,39 @@ async fn concurrent_requests_copy_the_wallets_and_deliver_one_key() {
 }
 
 #[tokio::test]
+async fn an_ipn_read_delivers_only_the_requested_secret_once_and_records_the_read() {
+    let t = common::start(Default::default()).await;
+    let (other, _) = t.project().await;
+    let store = &t.app.store;
+    let identity = HotIdentity::generate();
+    let secret = turmite::crypto::random_hex(24);
+    let sealed = t.app.sealer.seal_str("ipn_secret", &secret);
+    let id = store.create_project("Second", &sealed).await.unwrap();
+    let mut request = json!({"op":"project.ipn_secret", "request_id":Uuid::new_v4(), "project_id":id, "recipient":"invalid"});
+    call(&t, &request, 400).await;
+    request["recipient"] = json!(identity.recipient());
+    let (a, b) = tokio::join!(call(&t, &request, 200), call(&t, &request, 200));
+    let (first, replay) = if a["replayed"] == false { (a, b) } else { (b, a) };
+    assert!(replay == json!({"project_id":id,"replayed":true}));
+    assert_eq!(first["project_id"], id);
+    assert!(!first.to_string().contains(&secret));
+    assert!(first.get("api_key_age_base64").is_none());
+    let encoded = first["ipn_secret_age_base64"].as_str().unwrap();
+    let ciphertext = STANDARD.decode(encoded).unwrap();
+    assert!(HotIdentity::generate().decrypt(&ciphertext).is_err());
+    assert!(identity.decrypt(&ciphertext).unwrap().as_slice() == secret.as_bytes());
+    assert!(store.project(id).await.unwrap().ipn_secret == sealed);
+    assert!(store.list_api_keys(id).await.unwrap().is_empty());
+    request["project_id"] = json!(other);
+    call(&t, &request, 409).await;
+    let log = store.list_audit(Some(id), Page::new(20, 0)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].action, "project.ipn_secret_view");
+    let data = log[0].data.to_string();
+    assert!(!data.contains(&secret) && !data.contains(encoded) && !data.contains(&identity.recipient()));
+}
+
+#[tokio::test]
 async fn checkout_changes_preserve_other_fields_and_check_return_hosts() {
     let t = common::start(Default::default()).await;
     let (id, _) = t.project().await;
@@ -168,6 +201,10 @@ async fn bad_input_and_a_failed_audit_leave_no_key_or_project() {
     let error = call(&t, &key, 500).await;
     assert!(error.get("api_key_age_base64").is_none());
     assert!(!error.to_string().contains("reject_admin"));
+    key["op"] = json!("project.ipn_secret");
+    let error = call(&t, &key, 500).await;
+    assert!(error.get("ipn_secret_age_base64").is_none());
+    assert!(!error.to_string().contains("test-ipn-secret"));
     assert_eq!(store.list_projects().await.unwrap().len(), 1);
     assert_eq!(store.list_api_keys(id).await.unwrap().len(), 1);
 }

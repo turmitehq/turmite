@@ -37,6 +37,17 @@ enum Request {
     },
     #[serde(rename = "api_key.create")]
     Key { request_id: Uuid, project_id: i64, recipient: String },
+    #[serde(rename = "project.ipn_secret")]
+    IpnSecret { request_id: Uuid, project_id: i64, recipient: String },
+}
+
+fn parse_recipient(value: &str) -> Result<age::x25519::Recipient> {
+    value.parse().map_err(|_| Error::BadRequest("Use an age public key that starts with age1.".into()))
+}
+
+fn encrypt(recipient: &age::x25519::Recipient, secret: &[u8]) -> Result<String> {
+    let ciphertext = age::encrypt(recipient, secret).map_err(|_| Error::Internal("Cannot encrypt the secret.".into()))?;
+    Ok(STANDARD.encode(ciphertext))
 }
 
 fn read_request(input: impl Read) -> Result<Request> {
@@ -70,7 +81,10 @@ pub async fn request(input: impl Read) -> Result<Value> {
             store.insert_audit(None, None, "system", "project.list", "project", None, &json!({"via":"admin"}), None).await?;
             return Ok(json!({"projects": projects}));
         }
-        Request::Create { request_id, .. } | Request::Set { request_id, .. } | Request::Key { request_id, .. } => request_id.to_string(),
+        Request::Create { request_id, .. }
+        | Request::Set { request_id, .. }
+        | Request::Key { request_id, .. }
+        | Request::IpnSecret { request_id, .. } => request_id.to_string(),
     };
     let hash = sha256_hex(&serde_json::to_vec(&request).map_err(|_| Error::Internal("Cannot encode request.".into()))?);
     let mut tx = store.pool.begin().await?;
@@ -118,13 +132,23 @@ pub async fn request(input: impl Read) -> Result<Value> {
             ("project.settings", project_id, None)
         }
         Request::Key { project_id, recipient, .. } => {
-            let recipient: age::x25519::Recipient =
-                recipient.parse().map_err(|_| Error::BadRequest("Use an age public key that starts with age1.".into()))?;
+            let recipient = parse_recipient(&recipient)?;
             let (key, key_id) = PgStore::insert_api_key(&mut tx, project_id, "Merchant API", None).await?;
             let key = Zeroizing::new(key);
-            let ciphertext = age::encrypt(&recipient, key.as_bytes()).map_err(|_| Error::Internal("Cannot encrypt the key.".into()))?;
-            encrypted = Some(STANDARD.encode(ciphertext));
+            encrypted = Some(("api_key_age_base64", encrypt(&recipient, key.as_bytes())?));
             ("api_key.create", project_id, Some(key_id))
+        }
+        Request::IpnSecret { project_id, recipient, .. } => {
+            let recipient = parse_recipient(&recipient)?;
+            // A rotation must wait until the read is in the audit log.
+            let sealed: Vec<u8> = sqlx::query_scalar("SELECT ipn_secret FROM projects WHERE project_id = $1 FOR SHARE")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let secret = sealer.open_str("ipn_secret", &sealed)?;
+            encrypted = Some(("ipn_secret_age_base64", encrypt(&recipient, secret.as_bytes())?));
+            ("project.ipn_secret_view", project_id, None)
         }
     };
 
@@ -132,13 +156,13 @@ pub async fn request(input: impl Read) -> Result<Value> {
     if let Some(id) = key_id {
         result["api_key_id"] = json!(id);
     }
-    // Only the IDs go in the receipt. Even the encrypted key leaves the process once.
+    // Only the IDs go in the receipt. Each encrypted secret leaves the process once.
     audit["result"] = result.clone();
     PgStore::audit_admin_change(&mut tx, project_id, action, key_id, &audit).await?;
     tx.commit().await?;
     result["replayed"] = json!(false);
-    if let Some(key) = encrypted {
-        result["api_key_age_base64"] = json!(key);
+    if let Some((field, ciphertext)) = encrypted {
+        result[field] = json!(ciphertext);
     }
     Ok(result)
 }
