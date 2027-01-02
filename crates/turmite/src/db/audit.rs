@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 
 use super::{Page, PgStore};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub struct AuditRow {
@@ -20,6 +20,39 @@ pub struct AuditRow {
 }
 
 impl PgStore {
+    /// Serialize retries before the first write. A retry must never issue a second key.
+    pub(crate) async fn admin_receipt(conn: &mut sqlx::PgConnection, request_id: &str, hash: &str) -> Result<Option<serde_json::Value>> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('admin:' || $1))").bind(request_id).execute(&mut *conn).await?;
+        let data: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT data FROM audit_log WHERE data->>'via' = 'admin' AND data->>'request_id' = $1")
+                .bind(request_id)
+                .fetch_optional(conn)
+                .await?;
+        let Some(mut data) = data else { return Ok(None) };
+        if data["request_hash"] != hash {
+            return Err(Error::Conflict("This request ID has other data. Use a new ID for a new request.".into()));
+        }
+        Ok(Some(data["result"].take()))
+    }
+
+    pub(crate) async fn audit_admin_change(
+        conn: &mut sqlx::PgConnection,
+        project_id: i64,
+        action: &str,
+        key_id: Option<i64>,
+        data: &serde_json::Value,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO audit_log (project_id, actor, action, entity, entity_id, data) VALUES ($1, 'system', $2, $3, $4, $5)")
+            .bind(project_id)
+            .bind(action)
+            .bind(if key_id.is_some() { "api_key" } else { "project" })
+            .bind(key_id.unwrap_or(project_id).to_string())
+            .bind(data)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_audit(
         &self,

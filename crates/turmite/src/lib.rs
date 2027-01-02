@@ -1,6 +1,7 @@
 //! Turmite: a self-hosted crypto payment gateway.
 
 pub mod addresses;
+pub mod admin;
 pub mod app;
 pub mod auth;
 pub mod branding;

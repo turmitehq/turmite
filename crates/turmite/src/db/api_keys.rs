@@ -22,18 +22,28 @@ pub struct ApiKeyRow {
 impl PgStore {
     /// Create a key. Returns the full token; only its hash is stored.
     pub async fn create_api_key(&self, project_id: i64, label: &str, created_by: Option<i64>) -> Result<(String, i64)> {
+        Self::insert_api_key(&mut *self.pool.acquire().await?, project_id, label, created_by).await
+    }
+
+    pub(crate) async fn insert_api_key(
+        conn: &mut sqlx::PgConnection,
+        project_id: i64,
+        label: &str,
+        created_by: Option<i64>,
+    ) -> Result<(String, i64)> {
         let (token, last4) = ids::new_api_token("tm_");
         let id = sqlx::query_scalar(
-            "INSERT INTO api_keys (project_id, label, token_hash, token_last4, created_by) VALUES ($1,$2,$3,$4,$5) \
-             RETURNING api_key_id",
+            "INSERT INTO api_keys (project_id, label, token_hash, token_last4, created_by) \
+             SELECT project_id, $2, $3, $4, $5 FROM projects WHERE project_id = $1 RETURNING api_key_id",
         )
         .bind(project_id)
         .bind(label.trim())
         .bind(sha256_hex(token.as_bytes()))
         .bind(&last4)
         .bind(created_by)
-        .fetch_one(&self.pool)
-        .await?;
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::NotFound)?;
         Ok((token, id))
     }
 

@@ -19,6 +19,7 @@ Turmite is one binary, `turmite`, and the entrypoint of the Docker image. On an 
 | `turmite setup-link` | Prints the link or the code that creates the root account |
 | `turmite user reset2fa <email>` | Turns off two-factor for one user |
 | `turmite user reset-password <email>` | Sets a new random password for one user |
+| `turmite admin` | Reads one JSON request to list or set up shops and issue an encrypted API key |
 | `turmite project <command>` | Makes a shop, brands its checkout and prints its API key |
 | `turmite node <command>` | Lists the networks and nodes, or adds a node |
 | `turmite wallet <command>` | Lists or sets the wallets of a project |
@@ -111,7 +112,7 @@ The files get mode `600`. `turmite init` refuses to overwrite an existing `.env`
 To run it from the image:
 
 ```bash
-sudo docker run --rm -it --user 0:0 -v /opt/turmite:/data turmitehq/turmite:0.8.6 \
+sudo docker run --rm -it --user 0:0 -v /opt/turmite:/data turmitehq/turmite:0.9.0 \
   init --mode mainnet --site-url https://pay.example.com
 ```
 
@@ -168,6 +169,60 @@ Sets a new random password for the user with this email and prints it. Use it wh
 cd /opt/turmite
 sudo docker compose exec api turmite user reset-password ops@example.com
 ```
+
+## turmite admin
+
+Run the admin API through the server shell. It uses the database connection and the installation secret of the API container. It opens no port. A merchant API key gives no access to it.
+
+Send one JSON object of at most 3 MB on standard input. Read one JSON object on standard output. An error gives a nonzero exit code and a response with `statusCode`, `code` and `message`.
+
+```bash
+printf '%s' '{"op":"project.list"}' | sudo docker compose exec -T api turmite admin
+```
+
+The `projects` array gives the ID, name, tickers and checkout domain of each shop.
+
+For each change, generate a new UUID for `request_id`. Keep it for retries. Turmite saves the change and its audit entry in one transaction. A repeat returns the same IDs with `replayed: true`. Other data with the same ID gives error 409.
+
+To copy the wallets, network switches and hot wallet assignments of project 1, send a request such as this one.
+
+```json
+{"op":"project.create","request_id":"828ebb53-c747-4a5b-92cf-9f62113a9be1","name":"Shop","wallets_from":1}
+```
+
+Use the returned `project_id` in the next request. The new shop has its own IPN secret and no API keys.
+
+```json
+{
+  "op": "project.set",
+  "request_id": "0ef80c21-cfd3-4589-8247-4c49f96f10b3",
+  "project_id": 2,
+  "support_email": "help@shop.example",
+  "return_url": "https://shop.example/thanks",
+  "theme": {"radius": 12, "credit": false}
+}
+```
+
+You can also send `logo_base64` with the Base64 data of a PNG, JPEG or WebP file of at most 2 MB. Omit a setting to keep it. A [theme](/docs/checkout-theme/#copy-a-theme) replaces the full theme. The return URL must use an allowed host.
+
+### Send a key to a secret store
+
+Use the public key of the recipient from `age-keygen`. Keep the private key on the receiving machine.
+
+```json
+{"op":"api_key.create","request_id":"850fa923-24b7-4374-ba93-db066dc56b19","project_id":2,"recipient":"age1..."}
+```
+
+The first response includes `project_id`, `api_key_id` and `api_key_age_base64`. Decode the last field and pipe the decrypted key directly to your secret store. For example, with Bash, jq, age and Vault, put the request with the full public key in `request.json`.
+
+```bash
+set -eo pipefail
+reply=$(sudo docker compose exec -T api turmite admin < request.json)
+encrypted=$(printf '%s' "$reply" | jq -er '.api_key_age_base64')
+printf '%s' "$encrypted" | base64 -d | age -d -i identity.txt | vault kv put secret/shop api_key=-
+```
+
+Turmite never saves the encrypted key. A retry returns the IDs only. If you lose the first response, revoke that key before you request another one.
 
 ## turmite project
 
@@ -244,7 +299,7 @@ Prints the coins that each project accepts now. Below them, it lists what is sti
 
 ```text
 $ turmite check
-Turmite 0.8.6, testnet, https://pay.example.com
+Turmite 0.9.0, testnet, https://pay.example.com
 
 Project 1, My shop
 Accepts: ethbase, usdcbase
@@ -272,7 +327,7 @@ The command writes a `counters.raise` entry to the audit log.
 
 ## turmite version
 
-Prints `turmite` and the version, for example `turmite 0.8.6`, and exits.
+Prints `turmite` and the version, for example `turmite 0.9.0`, and exits.
 
 ```bash
 sudo docker compose exec api turmite version

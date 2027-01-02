@@ -44,6 +44,8 @@ enum Command {
         #[command(subcommand)]
         command: UserCommand,
     },
+    /// Server admin API. Read one JSON request from standard input.
+    Admin,
     /// Shops: make one, brand its checkout and get its API key.
     Project {
         #[command(subcommand)]
@@ -219,6 +221,18 @@ async fn run(cli: Cli) -> turmite::Result<()> {
                 )
                 .await?;
             println!("two-factor is off for {email}; they sign in with their password and set it up again");
+            Ok(())
+        }
+        Command::Admin => {
+            use std::io::Write;
+            let result = turmite::admin::request(std::io::stdin()).await;
+            let failed = result.is_err();
+            let reply = result.unwrap_or_else(|e| turmite::error::body(e.status(), e.code(), &e.public_message()));
+            writeln!(std::io::stdout().lock(), "{reply}")
+                .map_err(|_| turmite::Error::Internal("Cannot send the response. Check the output pipe.".into()))?;
+            if failed {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Command::Project { command } => turmite::project_cli::run(command).await,

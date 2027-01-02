@@ -202,6 +202,39 @@ fn coin_from_row(r: &PgRow) -> ExchangeCoin {
 impl PgStore {
     // ---- branding ----------------------------------------------------------
 
+    /// Keep the return host policy fixed between validation and the update.
+    pub(crate) async fn lock_return_hosts(conn: &mut sqlx::PgConnection, project_id: i64) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT return_hosts FROM projects WHERE project_id = $1 FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or(Error::NotFound)
+    }
+
+    pub(crate) async fn update_checkout(
+        conn: &mut sqlx::PgConnection,
+        project_id: i64,
+        changes: BrandingUpdate,
+        theme: Option<Theme>,
+        logo: Option<(Vec<u8>, String)>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE projects SET support_email = COALESCE($2, support_email), \
+             return_url = COALESCE($3, return_url), theme = COALESCE($4, theme), \
+             logo_png = COALESCE($5, logo_png), logo_hash = COALESCE($6, logo_hash), \
+             logo_url = CASE WHEN $6 IS NULL THEN logo_url END, updated_at = now() WHERE project_id = $1",
+        )
+        .bind(project_id)
+        .bind(changes.support_email)
+        .bind(changes.return_url)
+        .bind(theme.map(sqlx::types::Json))
+        .bind(logo.as_ref().map(|(png, _)| png))
+        .bind(logo.as_ref().map(|(_, hash)| hash))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub async fn branding(&self, project_id: i64) -> Result<BrandingRow> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {BRANDING_COLS} FROM projects WHERE project_id = $1")))
             .bind(project_id)

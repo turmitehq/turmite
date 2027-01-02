@@ -1,5 +1,7 @@
 //! Rules for the settings of a project. The dashboard and the command line both use them.
 
+use serde_json::{Value, json};
+
 use crate::{
     branding,
     config::Mode,
@@ -21,8 +23,23 @@ pub fn check_name(name: &str) -> Result<&str> {
 /// Make a project with a new IPN secret. `wallets_from`: a project whose wallets, network switches and
 /// hot wallets the new one gets.
 pub async fn create(store: &PgStore, sealer: &Sealer, name: &str, wallets_from: Option<i64>) -> Result<i64> {
-    let secret = sealer.seal_str("ipn_secret", &random_hex(24));
-    store.create_project_from(check_name(name)?, &secret, wallets_from).await
+    store.create_project_from(check_name(name)?, &new_ipn_secret(sealer), wallets_from).await
+}
+
+pub(crate) fn new_ipn_secret(sealer: &Sealer) -> Vec<u8> {
+    sealer.seal_str("ipn_secret", &random_hex(24))
+}
+
+pub(crate) async fn list(store: &PgStore) -> Result<Vec<Value>> {
+    let assets = store.list_asset_networks().await?;
+    let mut lines = Vec::new();
+    for p in store.list_projects().await? {
+        let on = store.enabled_asset_network_ids(p.project_id).await?;
+        let tickers: Vec<&str> = assets.iter().filter(|a| on.contains(&a.asset_network_id)).map(|a| a.ticker.as_str()).collect();
+        let domain = store.checkout_domain(p.project_id).await?;
+        lines.push(json!({ "project_id": p.project_id, "name": p.name, "tickers": tickers, "checkout_domain": domain }));
+    }
+    Ok(lines)
 }
 
 pub struct PaymentSettings {

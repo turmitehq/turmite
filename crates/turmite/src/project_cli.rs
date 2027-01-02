@@ -154,14 +154,7 @@ impl Cli {
     }
 
     async fn list(&self, json: bool) -> Result<String> {
-        let assets = self.store.list_asset_networks().await?;
-        let mut lines = Vec::new();
-        for p in self.store.list_projects().await? {
-            let on = self.store.enabled_asset_network_ids(p.project_id).await?;
-            let tickers: Vec<&str> = assets.iter().filter(|a| on.contains(&a.asset_network_id)).map(|a| a.ticker.as_str()).collect();
-            let domain = self.store.checkout_domain(p.project_id).await?;
-            lines.push(json!({ "project_id": p.project_id, "name": p.name, "tickers": tickers, "checkout_domain": domain }));
-        }
+        let lines = projects::list(&self.store).await?;
         if json {
             return Ok(Value::from(lines).to_string());
         }
